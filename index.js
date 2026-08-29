@@ -389,10 +389,67 @@
         };
     }
 
+    function round1(n){ return Number.isFinite(n) ? Math.round(n*10)/10 : null; }
+
+    function computeFingerprint(r){
+        const started = Date.parse(r.startedAt || '');
+        const response = Date.parse(r.responseAt || '');
+        const first = Date.parse(r.firstChunkAt || '');
+        const last = Date.parse(r.lastChunkAt || '');
+        const streamRuntimeSec = Number.isFinite(first) && Number.isFinite(last) ? round1((last-first)/1000) : null;
+        const responseAgeAtLastChunkSec = Number.isFinite(response) && Number.isFinite(last) ? round1((last-response)/1000) : null;
+        const requestAgeAtLastChunkSec = Number.isFinite(started) && Number.isFinite(last) ? round1((last-started)/1000) : null;
+        let stallFingerprint = null;
+        let suspectedFixedTimeoutSec = null;
+        if (Array.isArray(r.stallMarks) && r.stallMarks.length) {
+            const known = [600, 900, 1200, 1800];
+            const ages = [responseAgeAtLastChunkSec, requestAgeAtLastChunkSec].filter(Number.isFinite);
+            let best = null;
+            for (const threshold of known) {
+                for (const age of ages) {
+                    const delta = Math.abs(age-threshold);
+                    if (!best || delta < best.delta) best = { threshold, delta };
+                }
+            }
+            if (best && best.delta <= 20) {
+                stallFingerprint = 'fixed-timeout-like';
+                suspectedFixedTimeoutSec = best.threshold;
+            } else {
+                stallFingerprint = 'random-stall-like';
+            }
+        }
+        return { streamRuntimeSec, responseAgeAtLastChunkSec, requestAgeAtLastChunkSec, stallFingerprint, suspectedFixedTimeoutSec };
+    }
     function exportRecord(r){
         const copy = JSON.parse(JSON.stringify(r,(k,v)=>k.startsWith('_')?undefined:v));
         for (const k of ['startPerf','endPerf','responsePerf','firstChunkPerf','lastChunkPerf']) delete copy[k];
+        Object.assign(copy, computeFingerprint(copy));
         return copy;
+    }
+
+    async function fetchServerRecords(limit=50){
+        try {
+            const res = await fetch(`/api/plugins/stream-monitor-server/recent?limit=${Math.max(1,Math.min(50,limit))}`, { cache:'no-store' });
+            if (!res.ok) return null;
+            const data = await res.json();
+            return data && Array.isArray(data.records) ? data : null;
+        } catch { return null; }
+    }
+
+    function nearestServerRecord(clientRecord, serverRecords){
+        if (!clientRecord || !Array.isArray(serverRecords)) return null;
+        const ct = Date.parse(clientRecord.startedAt || '');
+        let best=null;
+        for (const sr of serverRecords) {
+            const st = Date.parse(sr.startedAt || '');
+            if (!Number.isFinite(ct) || !Number.isFinite(st)) continue;
+            const delta=Math.abs(st-ct);
+            if (delta>15000) continue;
+            const modelPenalty = clientRecord.model && sr.model && clientRecord.model !== sr.model ? 5000 : 0;
+            const score=delta+modelPenalty;
+            if (!best || score<best.score) best={score,record:sr};
+        }
+        return best?.record || null;
     }
 
     function summaryLine(r){
@@ -404,13 +461,16 @@
         return `${mark} ${when}  ${r.monitorMode}  HTTP ${r.status??'-'}  ${r.outcome}  ${r.chunkCount} chunks${stall}`;
     }
 
-    function getExportBundle(){
+    async function getExportBundle(){
         const exported = records.map(exportRecord);
+        const server = await fetchServerRecords(50);
         return {
             exportedAt:nowIso(),
-            version:'0.2.1',
+            version:'0.2.2',
             count:exported.length,
-            records:exported
+            serverCompanion: server ? { available:true, version:server.version, count:server.count } : { available:false },
+            records:exported,
+            serverRecords:server?.records || []
         };
     }
 
@@ -464,7 +524,7 @@
             </select>
           </div>
           <div class="stsm-note">
-            v0.2.1：修复“复制全部日志”；修复网络事件名被 wifi/unknown 覆盖；深度模式新增 30/60/120 秒卡流标记与当时网络快照。
+            v0.2.2：新增流时长/固定超时指纹；导出时自动附带可用的服务端 companion 日志，用于区分“上游不再来数据”和“ST 转发停住”。
           </div>
           <div class="stsm-actions">
             <button id="stsm-copy-latest" class="menu_button">复制最近一次</button>
@@ -493,15 +553,18 @@
             if (settings.mode==='deep') installDeepHooks();
         });
 
-        wrap.querySelector('#stsm-copy-latest').addEventListener('click',()=>{
+        wrap.querySelector('#stsm-copy-latest').addEventListener('click',async()=>{
             const r=records.at(-1);
             if(!r) return toast('Stream Monitor：暂无日志');
-            copyText(JSON.stringify(exportRecord(r),null,2),'Stream Monitor：已复制最近 1 条');
+            const out=exportRecord(r);
+            const server=await fetchServerRecords(50);
+            out.serverCompanion=server ? { available:true, matchedRecord:nearestServerRecord(out,server.records) } : { available:false };
+            copyText(JSON.stringify(out,null,2),'Stream Monitor：已复制最近 1 条');
         });
 
-        wrap.querySelector('#stsm-copy-all').addEventListener('click',()=>{
-            const bundle=getExportBundle();
-            copyText(JSON.stringify(bundle,null,2),`Stream Monitor：已复制 ${bundle.count} 条日志`);
+        wrap.querySelector('#stsm-copy-all').addEventListener('click',async()=>{
+            const bundle=await getExportBundle();
+            copyText(JSON.stringify(bundle,null,2),`Stream Monitor：已复制 ${bundle.count} 条日志；服务端 ${bundle.serverCompanion.available?'已附带':'未连接'}`);
         });
 
         wrap.querySelector('#stsm-clear').addEventListener('click',()=>{
@@ -528,7 +591,7 @@
             row.className='stsm-record';
             row.textContent=summaryLine(r);
             row.title='点击复制这一条诊断日志';
-            row.addEventListener('click',()=>copyText(JSON.stringify(exportRecord(r),null,2),'Stream Monitor：已复制这 1 条'));
+            row.addEventListener('click',async()=>{ const out=exportRecord(r); const server=await fetchServerRecords(50); out.serverCompanion=server?{available:true,matchedRecord:nearestServerRecord(out,server.records)}:{available:false}; copyText(JSON.stringify(out,null,2),'Stream Monitor：已复制这 1 条'); });
             list.appendChild(row);
         }
     }
@@ -550,5 +613,5 @@
         if(++tries>20 || document.getElementById('st-stream-monitor-panel')) clearInterval(timer);
     },1000);
 
-    console.info('[Stream Monitor] v0.2.1 installed');
+    console.info('[Stream Monitor] v0.2.2 installed');
 })();

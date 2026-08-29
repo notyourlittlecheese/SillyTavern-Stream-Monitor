@@ -1,0 +1,8 @@
+{
+  "name": "st-stream-monitor-server",
+  "version": "0.2.2",
+  "private": true,
+  "main": "index.js",
+  "description": "Optional SillyTavern server-side companion for Stream Monitor",
+  "license": "MIT"
+}

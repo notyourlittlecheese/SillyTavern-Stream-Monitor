@@ -1,0 +1,11 @@
+{
+  "display_name": "Stream Monitor",
+  "loading_order": 999,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "OpenAI / 小岛",
+  "version": "0.2.1",
+  "homePage": "https://github.com/notyourlittlecheese/SillyTavern-Stream-Monitor"
+}
